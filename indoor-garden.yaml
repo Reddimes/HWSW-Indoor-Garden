@@ -1,0 +1,34 @@
+# Board: Waveshare ESP32-C6-LCD-1.47 (Waveshare)
+# Definition: definitions/boards/waveshare_esp32_c6_lcd_1_47/manifest.yaml
+
+esphome:
+  name: indoor-garden
+  friendly_name: indoor-garden
+
+esp32:
+  board: esp32-c6-devkitc-1
+  variant: esp32c6
+  flash_size: 4MB
+  framework:
+    type: esp-idf
+
+logger:
+
+api:
+  encryption:
+    key: "JIm8a7ntf8BWPK4uVnTGpnJ9nAfZdVa4BiWfkE8jEOo="
+
+ota:
+  - platform: esphome
+    encryption:
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+
+# Bluetooth Proxy for ESP32-C6
+bluetooth_proxy:
+  active: true
+
+# Zigbee Coordinator - SMLIGHT SLZB-MR3U
+# Connected via Ethernet to the home network

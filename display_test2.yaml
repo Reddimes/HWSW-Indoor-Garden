@@ -1,0 +1,467 @@
+esphome:
+  name: display-test2
+  friendly_name: DISPLAY TEST2
+
+esp32:
+  board: esp32-s3-devkitc-1
+  flash_size: 16MB
+  framework:
+    type: esp-idf
+
+psram:
+  mode: octal
+  speed: 80MHz
+
+logger: 
+
+globals:
+  - id: set_days
+    type: int
+    restore_value: no
+    initial_value: '0'
+    
+  - id: set_hours
+    type: int
+    restore_value: no
+    initial_value: '0'
+    
+  - id: set_minutes
+    type: int
+    restore_value: no
+    initial_value: '15'
+
+  # state ~ 0 = adjust days, 1 = adjust hours, 2 = minutes, 3 = seconds, 4 = send values and start, 5= RUNNING
+  - id: ui_step
+    type: int
+    restore_value: no
+    initial_value: '0'
+
+  # active countdown in total seconds
+  - id: remaining_seconds
+    type: long
+    restore_value: no
+    initial_value: '0'
+
+  # to prevent double-triggering watering
+  - id: triggered
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+
+  - id: cw_pulses
+    type: int
+    restore_value: no
+    initial_value: '0'
+
+  - id: ccw_pulses
+    type: int
+    restore_value: no
+    initial_value: '0'
+
+# 1. ~ backlight power ~
+output:
+  - platform: ledc
+    pin: GPIO47
+    id: backlight_pwm
+
+light:
+  - platform: monochromatic
+    output: backlight_pwm
+    name: "Display Backlight"
+    id: display_backlight
+    restore_mode: ALWAYS_ON
+
+# 2. ~ QSPI bus for the SH8601 screen ~ 
+spi:
+  id: lcd_qspi
+  type: quad
+  clk_pin: GPIO13
+  data_pins:
+    - GPIO15
+    - GPIO16
+    - GPIO17
+    - GPIO18
+
+# 3. ~ touchscreen (tap to advance field / Start / Edit) ~ 
+i2c:
+  sda: GPIO11
+  scl: GPIO12
+  scan: false
+
+touchscreen:
+  - platform: cst816
+    id: knob_touch
+    interrupt_pin: GPIO9
+    reset_pin: GPIO10
+    skip_probe: true
+    on_touch:
+      - lambda: |-
+          if (id(ui_step) < 3) {
+            // Advance through DD -> HH -> MM -> START
+            id(ui_step) += 1;
+          } else if (id(ui_step) == 3) {
+            // Calculate total seconds and start countdown
+            long total = ((long)id(set_days) * 86400L) +
+                         ((long)id(set_hours) * 3600L) +
+                         ((long)id(set_minutes) * 60L);
+            if (total > 0) {
+              id(remaining_seconds) = total;
+              id(triggered) = false;
+              id(ui_step) = 4; // Enter RUNNING mode
+            }
+          } else {
+            // Tapping while running or finished pauses and returns to Days editor
+            id(ui_step) = 0;
+          }
+
+# 4. ~ knob pulse inputs (GPIO8 = clockwise, GPIO7 = counter) ~ 
+binary_sensor:
+  - platform: gpio
+    id: knob_cw
+    pin:
+      number: GPIO8
+      mode:
+        input: true
+        pullup: true
+      inverted: true
+    filters:
+      - delayed_on: 5ms
+    on_press:
+      - lambda: |-
+          id(ccw_pulses) = 0;
+          id(cw_pulses) += 1;
+          if (id(cw_pulses) >= 4) {
+            id(cw_pulses) = 0;
+            int step = id(ui_step);
+            if (step == 0) {
+              id(set_days) = (id(set_days) + 1) % 100;
+            } else if (step == 1) {
+              id(set_hours) = (id(set_hours) + 1) % 24;
+            } else if (step == 2) {
+              id(set_minutes) = (id(set_minutes) + 15) % 60;
+            } else if (step == 4) {
+              id(remaining_seconds) += 900;
+              id(triggered) = false;
+            }
+          }
+
+  - platform: gpio
+    id: knob_ccw
+    pin:
+      number: GPIO7
+      mode:
+        input: true
+        pullup: true
+      inverted: true
+    filters:
+      - delayed_on: 5ms
+    on_press:
+      - lambda: |-
+          id(cw_pulses) = 0;
+          id(ccw_pulses) += 1;
+          if (id(ccw_pulses) >= 4) {
+            id(ccw_pulses) = 0;
+            int step = id(ui_step);
+            if (step == 0) {
+              id(set_days) = (id(set_days) == 0) ? 99 : id(set_days) - 1;
+            } else if (step == 1) {
+              id(set_hours) = (id(set_hours) == 0) ? 23 : id(set_hours) - 1;
+            } else if (step == 2) {
+              id(set_minutes) = (id(set_minutes) == 0) ? 45 : id(set_minutes) - 15;
+            } else if (step == 4) {
+              if (id(remaining_seconds) >= 900) {
+                id(remaining_seconds) -= 900;
+              } else {
+                id(remaining_seconds) = 0;
+              }
+            }
+          }
+
+# 5. ~ countdown by 1sec ~ 
+interval:
+  - interval: 1s
+    then:
+      - lambda: |-
+          if (id(ui_step) == 4) {
+            if (id(remaining_seconds) > 0) {
+              id(remaining_seconds) -= 1;
+            }
+            if (id(remaining_seconds) == 0 && !id(triggered)) {
+              id(triggered) = true;
+              id(trigger_watering).execute();
+            }
+          }
+
+# 6. ~ [HARDWARE TRIGGER PLACEHOLDER] ~ 
+# echo: we might not even need this, i'm just carving some space out in here in case
+script:
+  - id: trigger_watering
+    then:
+      - logger.log: "Timer Finished! Releasing Water..."
+      # echo: add the trigger action here? i'm not 100% sure how it'll work
+
+# 7. ~ 360x360 SH8601 ui ~ 
+display:
+  - platform: mipi_spi
+    id: main_display
+    model: CUSTOM
+    bus_mode: quad
+    spi_id: lcd_qspi
+    cs_pin: GPIO14
+    reset_pin: GPIO21
+    dimensions:
+      width: 360
+      height: 360
+    color_order: rgb
+    invert_colors: true
+    data_rate: 40MHz
+    update_interval: 1s
+    init_sequence: # echo: get this into a header file
+      # these values are sourced from the manufacturer
+      - [0xF0, 0x28]
+      - [0xF2, 0x28]
+      - [0x73, 0xF0]
+      - [0x7C, 0xD1]
+      - [0x83, 0xE0]
+      - [0x84, 0x61]
+      - [0xF2, 0x82]
+      - [0xF0, 0x00]
+      - [0xF0, 0x01]
+      - [0xF1, 0x01]
+      - [0xB0, 0x56]
+      - [0xB1, 0x4D]
+      - [0xB2, 0x24]
+      - [0xB4, 0x87]
+      - [0xB5, 0x44]
+      - [0xB6, 0x8B]
+      - [0xB7, 0x40]
+      - [0xB8, 0x86]
+      - [0xBA, 0x00]
+      - [0xBB, 0x08]
+      - [0xBC, 0x08]
+      - [0xBD, 0x00]
+      - [0xC0, 0x80]
+      - [0xC1, 0x10]
+      - [0xC2, 0x37]
+      - [0xC3, 0x80]
+      - [0xC4, 0x10]
+      - [0xC5, 0x37]
+      - [0xC6, 0xA9]
+      - [0xC7, 0x41]
+      - [0xC8, 0x01]
+      - [0xC9, 0xA9]
+      - [0xCA, 0x41]
+      - [0xCB, 0x01]
+      - [0xD0, 0x91]
+      - [0xD1, 0x68]
+      - [0xD2, 0x68]
+      - [0xF5, 0x00, 0xA5]
+      - [0xDD, 0x4F]
+      - [0xDE, 0x4F]
+      - [0xF1, 0x10]
+      - [0xF0, 0x00]
+      - [0xF0, 0x02]
+      - [0xE0, 0xF0, 0x0A, 0x10, 0x09, 0x09, 0x36, 0x35, 0x33, 0x4A, 0x29, 0x15, 0x15, 0x2E, 0x34]
+      - [0xE1, 0xF0, 0x0A, 0x0F, 0x08, 0x08, 0x05, 0x34, 0x33, 0x4A, 0x39, 0x15, 0x15, 0x2D, 0x33]
+      - [0xF0, 0x10]
+      - [0xF3, 0x10]
+      - [0xE0, 0x07]
+      - [0xE1, 0x00]
+      - [0xE2, 0x00]
+      - [0xE3, 0x00]
+      - [0xE4, 0xE0]
+      - [0xE5, 0x06]
+      - [0xE6, 0x21]
+      - [0xE7, 0x01]
+      - [0xE8, 0x05]
+      - [0xE9, 0x02]
+      - [0xEA, 0xDA]
+      - [0xEB, 0x00]
+      - [0xEC, 0x00]
+      - [0xED, 0x0F]
+      - [0xEE, 0x00]
+      - [0xEF, 0x00]
+      - [0xF8, 0x00]
+      - [0xF9, 0x00]
+      - [0xFA, 0x00]
+      - [0xFB, 0x00]
+      - [0xFC, 0x00]
+      - [0xFD, 0x00]
+      - [0xFE, 0x00]
+      - [0xFF, 0x00]
+      - [0x60, 0x40]
+      - [0x61, 0x04]
+      - [0x62, 0x00]
+      - [0x63, 0x42]
+      - [0x64, 0xD9]
+      - [0x65, 0x00]
+      - [0x66, 0x00]
+      - [0x67, 0x00]
+      - [0x68, 0x00]
+      - [0x69, 0x00]
+      - [0x6A, 0x00]
+      - [0x6B, 0x00]
+      - [0x70, 0x40]
+      - [0x71, 0x03]
+      - [0x72, 0x00]
+      - [0x73, 0x42]
+      - [0x74, 0xD8]
+      - [0x75, 0x00]
+      - [0x76, 0x00]
+      - [0x77, 0x00]
+      - [0x78, 0x00]
+      - [0x79, 0x00]
+      - [0x7A, 0x00]
+      - [0x7B, 0x00]
+      - [0x80, 0x48]
+      - [0x81, 0x00]
+      - [0x82, 0x06]
+      - [0x83, 0x02]
+      - [0x84, 0xD6]
+      - [0x85, 0x04]
+      - [0x86, 0x00]
+      - [0x87, 0x00]
+      - [0x88, 0x48]
+      - [0x89, 0x00]
+      - [0x8A, 0x08]
+      - [0x8B, 0x02]
+      - [0x8C, 0xD8]
+      - [0x8D, 0x04]
+      - [0x8E, 0x00]
+      - [0x8F, 0x00]
+      - [0x90, 0x48]
+      - [0x91, 0x00]
+      - [0x92, 0x0A]
+      - [0x93, 0x02]
+      - [0x94, 0xDA]
+      - [0x95, 0x04]
+      - [0x96, 0x00]
+      - [0x97, 0x00]
+      - [0x98, 0x48]
+      - [0x99, 0x00]
+      - [0x9A, 0x0C]
+      - [0x9B, 0x02]
+      - [0x9C, 0xDC]
+      - [0x9D, 0x04]
+      - [0x9E, 0x00]
+      - [0x9F, 0x00]
+      - [0xA0, 0x48]
+      - [0xA1, 0x00]
+      - [0xA2, 0x05]
+      - [0xA3, 0x02]
+      - [0xA4, 0xD5]
+      - [0xA5, 0x04]
+      - [0xA6, 0x00]
+      - [0xA7, 0x00]
+      - [0xA8, 0x48]
+      - [0xA9, 0x00]
+      - [0xAA, 0x07]
+      - [0xAB, 0x02]
+      - [0xAC, 0xD7]
+      - [0xAD, 0x04]
+      - [0xAE, 0x00]
+      - [0xAF, 0x00]
+      - [0xB0, 0x48]
+      - [0xB1, 0x00]
+      - [0xB2, 0x09]
+      - [0xB3, 0x02]
+      - [0xB4, 0xD9]
+      - [0xB5, 0x04]
+      - [0xB6, 0x00]
+      - [0xB7, 0x00]
+      - [0xB8, 0x48]
+      - [0xB9, 0x00]
+      - [0xBA, 0x0B]
+      - [0xBB, 0x02]
+      - [0xBC, 0xDB]
+      - [0xBD, 0x04]
+      - [0xBE, 0x00]
+      - [0xBF, 0x00]
+      - [0xC0, 0x10]
+      - [0xC1, 0x47]
+      - [0xC2, 0x56]
+      - [0xC3, 0x65]
+      - [0xC4, 0x74]
+      - [0xC5, 0x88]
+      - [0xC6, 0x99]
+      - [0xC7, 0x01]
+      - [0xC8, 0xBB]
+      - [0xC9, 0xAA]
+      - [0xD0, 0x10]
+      - [0xD1, 0x47]
+      - [0xD2, 0x56]
+      - [0xD3, 0x65]
+      - [0xD4, 0x74]
+      - [0xD5, 0x88]
+      - [0xD6, 0x99]
+      - [0xD7, 0x01]
+      - [0xD8, 0xBB]
+      - [0xD9, 0xAA]
+      - [0xF3, 0x01]
+      - [0xF0, 0x00]
+      - [0x21]
+      - [0x11]
+      - delay 120ms
+      - [0x29]
+    lambda: |- 
+      it.fill(Color::BLACK);
+
+      int step = id(ui_step);
+      Color blue = Color(0, 150, 255);
+      Color green = Color(0, 220, 100);
+      Color yellow = Color(255, 210, 0);
+      Color red = Color(255, 60, 60);
+      Color gray = Color(150, 150, 150);
+
+      Color ring_color = (step == 4) ? (id(remaining_seconds) == 0 ? red : green) : blue;
+      it.circle(180, 180, 174, ring_color);
+      it.circle(180, 180, 173, ring_color);
+
+      // Header: "Water Timer"
+      it.printf(180, 82, id(font_med), Color::WHITE, TextAlign::CENTER, "Water Timer");
+
+      if (step < 4) {
+        // SETUP MODE: DD : HH : MM
+        const char* labels[] = {"SET DAYS", "SET HOURS", "SET MINUTES", "TAP TO START"};
+        it.printf(180, 132, id(font_small), yellow, TextAlign::CENTER, "%s", labels[step]);
+
+        it.printf(180, 188, id(font_large), Color::WHITE, TextAlign::CENTER,
+                  "%02d:%02d:%02d", id(set_days), id(set_hours), id(set_minutes));
+
+        // underline indicator under the active field (DD, HH, or MM)
+        int underline_x[] = {104, 180, 256};
+        if (step < 3) {
+          it.filled_rectangle(underline_x[step] - 24, 222, 48, 4, yellow);
+        }
+
+        it.printf(180, 265, id(font_small), (step == 3) ? green : gray, TextAlign::CENTER,
+                  (step == 3) ? "[ TAP SCREEN TO START ]" : "Turn knob | Tap next");
+      } else {
+        // ACTIVE COUNTDOWN MODE: DD : HH : MM
+        long total = id(remaining_seconds);
+        int days = total / 86400;
+        int hrs = (total % 86400) / 3600;
+        int mins = (total % 3600) / 60;
+
+        it.printf(180, 132, id(font_small), gray, TextAlign::CENTER, "DD : HH : MM");
+        it.printf(180, 188, id(font_large), Color::WHITE, TextAlign::CENTER,
+                  "%02d:%02d:%02d", days, hrs, mins);
+
+        if (total == 0) {
+          it.printf(180, 255, id(font_small), red, TextAlign::CENTER, "Releasing Water...");
+        } else {
+          it.printf(180, 255, id(font_small), green, TextAlign::CENTER, "Timer Active. Counting Down...");
+        }
+        it.printf(180, 290, id(font_small), gray, TextAlign::CENTER, "Knob +/-15m | Tap to reset");
+      }
+
+font:
+  - file: "gfonts://Roboto"
+    id: font_large
+    size: 52
+  - file: "gfonts://Roboto"
+    id: font_med
+    size: 28
+  - file: "gfonts://Roboto"
+    id: font_small
+    size: 19

@@ -1,0 +1,35 @@
+services:
+  HomeAssistant:
+    container_name: HomeAssistant
+    image: "ghcr.io/home-assistant/home-assistant:stable"
+    user: 1000:1000
+    volumes:
+      - /volume1/docker/HomeAssistant:/config
+      - /etc/localtime:/etc/localtime
+    ports:
+      - "8123:8123"
+    restart: unless-stopped
+  zigbee2mqtt:
+    container_name: zigbee2mqtt
+    image: ghcr.io/koenkk/zigbee2mqtt
+    user: 1000:1000
+    restart: unless-stopped
+    volumes:
+      - /volume1/docker/zibgee2mqtt:/app/data
+      - /run/udev:/run/udev:ro
+    # network_mode: host
+    ports:
+      # Frontend port
+      - 8080:8080
+  mosquitto:
+    container_name: mosquitto
+    image: eclipse-mosquitto:2
+    user: 1000:1000
+    restart: unless-stopped
+    ports:
+      - "1883:1883"
+      - "9001:9001"
+    volumes:
+      - /volume1/docker/mosquitto/config:/mosquitto/config:ro
+      - /volume1/docker/mosquitto/data:/mosquitto/data
+      - /volume1/docker/mosquitto/log:/mosquitto/log
